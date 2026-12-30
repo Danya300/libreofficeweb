@@ -1,0 +1,322 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: loweb
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: loweb
+  namespace: loweb
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: loweb-orchestrator
+  namespace: loweb
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create", "get"]
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: loweb-orchestrator
+  namespace: loweb
+subjects:
+  - kind: ServiceAccount
+    name: loweb
+    namespace: loweb
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: loweb-orchestrator
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: loweb-app-data
+  namespace: loweb
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: loweb-rustfs-data
+  namespace: loweb
+  labels:
+    app: rustfs
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rustfs
+  namespace: loweb
+  labels:
+    app: rustfs
+spec:
+  type: ClusterIP
+  selector:
+    app: rustfs
+  ports:
+    - name: s3
+      port: 9000
+      targetPort: 9000
+    - name: console
+      port: 9001
+      targetPort: 9001
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rustfs
+  namespace: loweb
+  labels:
+    app: rustfs
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: rustfs
+  template:
+    metadata:
+      labels:
+        app: rustfs
+    spec:
+      securityContext:
+        fsGroup: 10001
+      initContainers:
+        - name: volume-permission-helper
+          image: rustfs/rustfs:latest
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-c", "chown -R 10001:10001 /data"]
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      containers:
+        - name: rustfs
+          image: rustfs/rustfs:latest
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: RUSTFS_ADDRESS
+              value: "0.0.0.0:9000"
+            - name: RUSTFS_CONSOLE_ADDRESS
+              value: "0.0.0.0:9001"
+            - name: RUSTFS_CONSOLE_ENABLE
+              value: "true"
+            - name: RUSTFS_VOLUMES
+              value: /data
+            - name: RUSTFS_OBS_LOGGER_LEVEL
+              value: info
+            - name: RUSTFS_OBS_LOG_DIRECTORY
+              value: /logs
+            - name: RUSTFS_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: loweb-rustfs
+                  key: access-key
+            - name: RUSTFS_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: loweb-rustfs
+                  key: secret-key
+            - name: RUSTFS_CONSOLE_S3_ENDPOINT
+              value: "http://127.0.0.1:9000"
+            - name: RUSTFS_CONSOLE_STS_ENDPOINT
+              value: "http://127.0.0.1:9000"
+            - name: RUSTFS_CORS_ALLOWED_ORIGINS
+              value: "http://127.0.0.1:9001"
+            - name: RUSTFS_CONSOLE_CORS_ALLOWED_ORIGINS
+              value: "http://127.0.0.1:9001"
+          ports:
+            - name: s3
+              containerPort: 9000
+            - name: console
+              containerPort: 9001
+          securityContext:
+            runAsUser: 10001
+            runAsGroup: 10001
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: 9000
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 9000
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: logs
+              mountPath: /logs
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: loweb-rustfs-data
+        - name: logs
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: loweb
+  namespace: loweb
+  labels:
+    app: loweb
+spec:
+  type: ClusterIP
+  selector:
+    app: loweb
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: loweb
+  namespace: loweb
+  labels:
+    app: loweb
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: loweb
+  template:
+    metadata:
+      labels:
+        app: loweb
+    spec:
+      serviceAccountName: loweb
+      containers:
+        - name: app
+          image: loweb-app:1.2
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: PORT
+              value: "8080"
+            - name: HOST
+              value: "0.0.0.0"
+            - name: LO_BACKEND
+              value: kubernetes
+            - name: LO_DATA_DIR
+              value: /data
+            - name: LO_K8S_NAMESPACE
+              value: loweb
+            - name: LO_ALLOWED_HOSTS
+              value: "localhost,127.0.0.1,loweb,loweb.loweb.svc,loweb.loweb.svc.cluster.local"
+            - name: LO_IMAGE
+              value: "lscr.io/linuxserver/libreoffice:latest"
+            - name: LO_K8S_IMAGE_PULL_POLICY
+              value: IfNotPresent
+            - name: LO_SESSION_CPUS
+              value: "2"
+            - name: LO_SESSION_MEMORY
+              value: "2g"
+            - name: LO_SESSION_K8S_MEMORY
+              value: "2Gi"
+            - name: LO_SESSION_SHM
+              value: "512m"
+            - name: LO_SESSION_STORAGE
+              value: "2Gi"
+            - name: LO_DESKTOP_ORIGINS
+              value: "http://localhost:8080,http://127.0.0.1:8080"
+            - name: S3_ENDPOINT
+              value: "http://rustfs:9000"
+            - name: S3_BUCKET
+              value: loweb
+            - name: S3_REGION
+              value: us-east-1
+            - name: S3_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: loweb-rustfs
+                  key: access-key
+            - name: S3_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: loweb-rustfs
+                  key: secret-key
+            - name: LO_ADMIN_USER
+              valueFrom:
+                secretKeyRef:
+                  name: loweb-admin
+                  key: username
+            - name: LO_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: loweb-admin
+                  key: password
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "2"
+              memory: 1Gi
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: loweb-app-data
